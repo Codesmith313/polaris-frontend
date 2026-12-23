@@ -83,27 +83,6 @@ export function TradeCard({
   const [txError, setTxError] = useState<string | null>(null);
   const [txCancelled, setTxCancelled] = useState(false);
 
-  // Measures the card's rendered height and publishes it as a CSS variable
-  // (`--trade-card-height`) on the document root. The detail pages use it to
-  // pad their scroll container so the fixed mobile bottom sheet never covers
-  // the last of the market details — a fixed `pb-56` breaks as soon as the
-  // card grows (error, rollover note, result reveal, email form).
-  const cardRef = useRef<HTMLDivElement | null>(null);
-  useEffect(() => {
-    const el = cardRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const root = document.documentElement;
-    const observer = new ResizeObserver((entries) => {
-      const height = entries[0]?.contentRect.height ?? el.offsetHeight;
-      root.style.setProperty('--trade-card-height', `${Math.ceil(height)}px`);
-    });
-    observer.observe(el);
-    return () => {
-      observer.disconnect();
-      root.style.removeProperty('--trade-card-height');
-    };
-  }, []);
-
   const { data: market } = useQuery({
     queryKey: qk.market.detail(marketId),
     queryFn: () => api.getMarket(marketId),
@@ -132,7 +111,7 @@ export function TradeCard({
   // costs nothing extra when the header already fetched it. Used to preflight
   // the buy amount so an over-balance trade never opens a signing prompt.
   const { data: walletBalance } = useQuery({
-    queryKey: ['walletBalance', wallet?.address],
+    queryKey: qk.wallet.balance(wallet?.address),
     queryFn: () => api.getBalance(wallet!.address),
     enabled: !!wallet,
   });
@@ -244,7 +223,7 @@ export function TradeCard({
 
   if (!market) {
     return (
-      <Card ref={cardRef} className={className}>
+      <Card className={className}>
         <CardBody className={bodyClassName}>
           <p className="text-sm text-[var(--muted)]">Loading…</p>
         </CardBody>
@@ -391,7 +370,7 @@ export function TradeCard({
               className="w-full"
               variant={side === 'Yes' ? 'yes' : 'no'}
               onClick={handleTrade}
-              disabled={busy || connecting || !state || !fee || !payoutPreview}
+              disabled={busy || connecting || !state || !fee || !payoutPreview || insufficientBalance}
             >
               {connecting
                 ? 'Confirm in Freighter…'
@@ -403,6 +382,11 @@ export function TradeCard({
                     : 'Confirm in Freighter…'
                   : `Buy ${side}`}
             </Button>
+            {insufficientBalance && balanceStroops != null && (
+              <p className="text-center text-xs text-[var(--no)]">
+                Insufficient balance (you have {stroopsToXlm(balanceStroops.toString())} XLM)
+              </p>
+            )}
             {!wallet && !connecting && (
               <p className="text-center text-[11px] text-[var(--faint)]">
                 Connects Freighter &mdash; sign with your own wallet, no custodial account
