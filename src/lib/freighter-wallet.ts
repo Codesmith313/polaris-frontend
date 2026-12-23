@@ -191,75 +191,86 @@ async function getContractSpec(
 }
 
 /**
- * Runs a market/perpetual contract call authored by the connected wallet.
+ * Runs a market/perpetual contract call authorized by the stored wallet.
  *
- * The transaction is assembled and signed client-side (Freighter), then
- * submitted through the backend's relay so the app never needs to hold the
- * user's secret. Returns the transaction hash so callers can render a
- * "Confirmed — ref …" reference.
+ * - `'freighter'`: builds, simulates, and signs the transaction client-side
+ *   with Freighter and submits it directly to Soroban RPC; the connected
+ *   wallet pays its own fee.
+ * - `'email'`: a single call to `/auth/email/trade`, which signs with the
+ *   session's server-held custodial key.
  *
- * A missing hash is treated as a hard error rather than an empty string: if
+ * Returns the transaction hash so callers can render a "Confirmed — ref …"
+ * reference. A missing hash is treated as a hard error rather than an empty string: if
  * neither response shape carries a hash (SDK version drift, an unexpected
  * send path), the UI would otherwise claim "Confirmed" with a blank ref and
  * no way to look the transaction up. Throwing forces the caller to surface a
  * real failure instead of a false success.
  */
 export async function callAsWallet(
+  wallet: StoredWallet,
   contractId: string,
-  fn: TradeFunction,
-  args: Record<string, unknown>,
-  address: string,
-): Promise<string> {
-  const { contract, TransactionBuilder, Networks, BASE_FEE, nativeToScVal, Address } = await import(
-    '@stellar/stellar-sdk'
-  );
-  const spec = await getContractSpec(contractId, config.rpcUrl, config.stellarNetworkPassphrase);
+  functionName: TradeFunction,
+  args: Record<string, string | number>,
+  contractKind?: 'market' | 'perpetual',
+): Promise<{ txHash: string }> {
+  if (wallet.kind === 'email') {
+    return api.emailTrade({
+      contractId,
+      function: functionName,
+      args,
+      contractKind,
+    });
+  }
+
+  const { contract } = await import('@stellar/stellar-sdk');
+  const rpcUrl = config.stellarRpcUrl;
+  const networkPassphrase = config.stellarNetworkPassphrase;
+  const spec = await getContractSpec(contractId, rpcUrl, networkPassphrase);
   const client = new contract.Client(spec, {
     contractId,
-    rpcUrl: config.rpcUrl,
-    networkPassphrase: config.stellarNetworkPassphrase,
+    rpcUrl,
+    networkPassphrase,
+    publicKey: wallet.address,
+    signTransaction: async (xdr: string) => {
+      const { signedTxXdr, error } = await withTimeout(
+        Freighter.signTransaction(xdr, { networkPassphrase, address: wallet.address }),
+        SIGN_TIMEOUT_MS,
+        'Freighter didn’t respond to the signing prompt — check the extension popup, or try again.',
+      );
+      if (error || !signedTxXdr) {
+        if (isUserDeclined(error?.message)) {
+          throw new UserCancelledError();
+        }
+        throw new Error(error?.message ?? 'Signing was cancelled.');
+      }
+      return { signedTxXdr, signerAddress: wallet.address };
+    },
   });
 
+  const tradeContract = client as unknown as TradeContract;
   const wireArgs: Record<string, unknown> = { ...args };
-  for (const field of I128_FIELDS) {
-    if (field in wireArgs) {
-      wireArgs[field] = nativeToScVal(wireArgs[field], { type: 'i128' });
+  for (const field of I128_FIELDS[functionName] ?? []) {
+    if (wireArgs[field] !== undefined) {
+      wireArgs[field] = BigInt(String(wireArgs[field]));
     }
   }
-  if (PREDICTION_FIELD in wireArgs) {
-    wireArgs[PREDICTION_FIELD] = predictionScVal(String(wireArgs[PREDICTION_FIELD]));
+  const predictionField = PREDICTION_FIELD[functionName];
+  if (predictionField && wireArgs[predictionField] !== undefined) {
+    wireArgs[predictionField] = predictionScVal(String(wireArgs[predictionField]));
   }
-  wireArgs[AUTH_ADDRESS_PARAM] = new Address(address).toScVal();
+  const authParam = AUTH_ADDRESS_PARAM[functionName];
+  if (authParam) {
+    wireArgs[authParam] = wallet.address;
+  }
 
-  const tradeContract = client as unknown as TradeContract;
-  const assembled = await tradeContract[fn](wireArgs);
-
-  const signed = await withTimeout(
-    assembled.sign({
-      signTransaction: async (xdr: string) => {
-        const { signedTxXdr, error } = await Freighter.signTransaction(xdr, {
-          networkPassphrase: config.stellarNetworkPassphrase,
-          address,
-        });
-        if (error) {
-          if (isUserDeclined(error.message)) {
-            throw new UserCancelledError();
-          }
-          throw new Error(error.message);
-        }
-        return { signedTxXdr };
-      },
-    }),
-    SIGN_TIMEOUT_MS,
-    'Freighter didn’t respond to the signing prompt — check the extension popup, or try again.',
-  );
-
-  const sent = await signed.send();
-  const txHash = sent.sendTransactionResponse?.hash ?? sent.getTransactionResponse?.txHash;
+  const assembled = await tradeContract[functionName](wireArgs);
+  const sent = await assembled.signAndSend();
+  if (sent.getTransactionResponse?.status !== 'SUCCESS') {
+    throw new Error('The transaction was not confirmed on-chain.');
+  }
+  const txHash = sent.getTransactionResponse.txHash;
   if (!txHash) {
-    throw new Error(
-      'Transaction was sent but no hash was returned — check your wallet history.',
-    );
+    throw new Error('Transaction was sent but no hash was returned — check your wallet history.');
   }
-  return txHash;
+  return { txHash };
 }
